@@ -1,0 +1,711 @@
+name: Build APK 4
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Signing key (made once, then reused)
+        run: |
+          if [ ! -f app-key.p12 ]; then
+            openssl rand -hex 24 > app-key.pass
+            keytool -genkeypair -keystore app-key.p12 -storetype PKCS12 -storepass:file app-key.pass -keypass:file app-key.pass -alias faizan -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Faizan Auto Store"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add app-key.p12 app-key.pass
+            git commit -m "Save app signing key"
+            git push
+          fi
+      - name: Write settings.gradle
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'FILE_END'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FaizanAutoStore"
+          include ':app'
+          FILE_END
+      - name: Write build.gradle
+        run: |
+          mkdir -p .
+          cat > build.gradle <<'FILE_END'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          FILE_END
+      - name: Write gradle.properties
+        run: |
+          mkdir -p .
+          cat > gradle.properties <<'FILE_END'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          FILE_END
+      - name: Write app/build.gradle
+        run: |
+          mkdir -p app
+          cat > app/build.gradle <<'FILE_END'
+          plugins {
+              id 'com.android.application'
+          }
+
+          // The signing key is never stored in this project.
+          // GitHub Actions passes it in from repository Secrets.
+          def keystoreFile = System.getenv('KEYSTORE_FILE')
+
+          android {
+              namespace 'com.faizan.autostore'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.faizan.autostore'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode(4000 + (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+                  versionName "4.${System.getenv('GITHUB_RUN_NUMBER') ?: '0'}"
+              }
+
+              signingConfigs {
+                  if (keystoreFile) {
+                      release {
+                          storeFile file(keystoreFile)
+                          storePassword System.getenv('KEYSTORE_PASSWORD')
+                          keyAlias System.getenv('KEY_ALIAS')
+                          keyPassword System.getenv('KEY_PASSWORD')
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      if (keystoreFile) {
+                          signingConfig signingConfigs.release
+                      }
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  checkReleaseBuilds false
+              }
+          }
+          FILE_END
+      - name: Write app/src/main/AndroidManifest.xml
+        run: |
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FILE_END'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <application android:label="Faizan Auto Store" android:icon="@mipmap/ic_launcher" android:allowBackup="true">
+              <activity android:name=".Main" android:exported="true" android:windowSoftInputMode="adjustResize" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".Reminders" android:exported="false">
+                <intent-filter>
+                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          FILE_END
+      - name: Write app/src/main/java/com/faizan/autostore/Reminders.java
+        run: |
+          mkdir -p app/src/main/java/com/faizan/autostore
+          cat > app/src/main/java/com/faizan/autostore/Reminders.java <<'FILE_END'
+          package com.faizan.autostore;
+
+          import android.app.*;
+          import android.content.*;
+          import android.net.Uri;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          /** Keeps one phone alarm for each unpaid loan and shows the notification. */
+          public class Reminders extends BroadcastReceiver {
+              private static SharedPreferences store(Context c) { return c.getSharedPreferences("reminders", 0); }
+
+              static void save(Context c, String json) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  for (String id : store(c).getStringSet("ids", new HashSet<String>())) am.cancel(alarm(c, id, ""));
+                  store(c).edit().putString("list", json).apply();
+                  schedule(c, false);
+              }
+
+              static void schedule(Context c, boolean afterRestart) {
+                  AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                  Set<String> ids = new HashSet<>();
+                  try {
+                      JSONArray list = new JSONArray(store(c).getString("list", "[]"));
+                      for (int i = 0; i < list.length(); i++) {
+                          JSONObject l = list.getJSONObject(i);
+                          String id = l.getString("id");
+                          long when = l.getLong("when");
+                          if (when > System.currentTimeMillis()) {
+                              PendingIntent p = alarm(c, id, l.toString());
+                              try { am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, p); }
+                              catch (SecurityException e) { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, p); }
+                              ids.add(id);
+                          } else if (afterRestart && !store(c).getBoolean(id + ":" + when, false)) {
+                              show(c, l);
+                          }
+                      }
+                  } catch (Exception ignored) { }
+                  store(c).edit().putStringSet("ids", ids).apply();
+              }
+
+              private static PendingIntent alarm(Context c, String id, String loan) {
+                  Intent i = new Intent(c, Reminders.class).setAction("ring").setData(Uri.parse("loan:" + id)).putExtra("loan", loan);
+                  return PendingIntent.getBroadcast(c, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              private static void show(Context c, JSONObject l) throws Exception {
+                  NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel("due", "Loan reminders", NotificationManager.IMPORTANCE_HIGH));
+                  String id = l.getString("id");
+                  String link = l.optString("link", "");
+                  Intent open = link.isEmpty()
+                      ? new Intent(c, Main.class).putExtra("page", l.optString("page", ""))
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                      : new Intent(Intent.ACTION_VIEW, Uri.parse(link));
+                  PendingIntent tap = PendingIntent.getActivity(c, id.hashCode(), open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  String title = l.optString("title", "Abbu: send reminder to " + l.optString("name"));
+                  String text = l.optString("text", "Tap to open WhatsApp · واٹس ایپ کھولنے کے لیے دبائیں");
+                  nm.notify(id.hashCode(), new Notification.Builder(c, "due")
+                      .setSmallIcon(R.drawable.ic_note)
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setStyle(new Notification.BigTextStyle().bigText(text))
+                      .setContentIntent(tap).setAutoCancel(true).build());
+                  store(c).edit().putBoolean(id + ":" + l.getLong("when"), true).apply();
+              }
+
+              @Override public void onReceive(Context c, Intent i) {
+                  if ("ring".equals(i.getAction())) {
+                      try { show(c, new JSONObject(i.getStringExtra("loan"))); } catch (Exception ignored) { }
+                  } else {
+                      schedule(c, true);
+                  }
+              }
+          }
+          FILE_END
+      - name: Write app/src/main/java/com/faizan/autostore/Main.java
+        run: |
+          mkdir -p app/src/main/java/com/faizan/autostore
+          cat > app/src/main/java/com/faizan/autostore/Main.java <<'FILE_END'
+          package com.faizan.autostore;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import org.json.JSONObject;
+
+          public class Main extends Activity {
+              private WebView web;
+              private String backupText;
+              private ValueCallback<Uri[]> picker;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "Phone");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); }
+                          catch (Exception e) { toast("WhatsApp or browser not found"); }
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          picker = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+                          startActivityForResult(i, 2);
+                          return true;
+                      }
+                  });
+                  String page = getIntent().getStringExtra("page");
+                  web.loadUrl("file:///android_asset/index.html" + (page == null ? "" : "#" + page));
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+              }
+
+              @Override protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  String page = intent.getStringExtra("page");
+                  if (page != null) web.loadUrl("file:///android_asset/index.html#" + page);
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  if (code == 3) {
+                      ArrayList<String> words = (result == RESULT_OK && data != null)
+                          ? data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS) : null;
+                      String said = (words == null || words.isEmpty()) ? "" : words.get(0);
+                      web.evaluateJavascript("window.heard(" + JSONObject.quote(said) + ")", null);
+                      return;
+                  }
+                  Uri uri = (result == RESULT_OK && data != null) ? data.getData() : null;
+                  if (code == 1 && uri != null) {
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          out.write(backupText.getBytes("UTF-8"));
+                          toast("Backup saved");
+                      } catch (Exception e) { toast("Backup NOT saved"); }
+                  }
+                  if (code == 2 && picker != null) {
+                      picker.onReceiveValue(uri == null ? null : new Uri[]{uri});
+                      picker = null;
+                  }
+              }
+
+              @Override public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+
+              private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_LONG).show(); }
+
+              class Bridge {
+                  @JavascriptInterface public void listen(final String prompt) {
+                      runOnUiThread(() -> {
+                          Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                              .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                              .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ur-PK")
+                              .putExtra(RecognizerIntent.EXTRA_PROMPT, prompt);
+                          try { startActivityForResult(i, 3); }
+                          catch (Exception e) {
+                              toast("Voice typing is not on this phone. Please type.");
+                              web.evaluateJavascript("window.heard('')", null);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface public void sync(String json) { Reminders.save(Main.this, json); }
+
+                  @JavascriptInterface public void copy(String text) {
+                      ClipboardManager c = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                      c.setPrimaryClip(ClipData.newPlainText("message", text));
+                  }
+
+                  @JavascriptInterface public void backup(final String name, String text) {
+                      backupText = text;
+                      runOnUiThread(() -> startActivityForResult(
+                          new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                              .setType("application/json").putExtra(Intent.EXTRA_TITLE, name), 1));
+                  }
+              }
+          }
+          FILE_END
+      - name: Write app/src/main/assets/index.html
+        run: |
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/index.html <<'FILE_END'
+          <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>[hidden]{display:none!important}body{margin:0}</style></head><body>
+          <title>Faizan Auto Store</title>
+          <meta name="claude:search" content="A loan notebook in English and Urdu. Add a page per borrower with amount, WhatsApp number, address and dates, record money received, and prepare WhatsApp reminders on the return date. Colorful ledger for loans given to people.">
+          <meta name="claude:viewport-fit-sides" content="cover">
+          <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Nastaliq+Urdu:wght@500;700&family=Baloo+2:wght@600;800&family=Inter:wght@400;600&display=swap">
+          <style>
+          /* layout: rainbow cover, totals, due list, then pages; one page view at a time */
+          :root{--bg:#f3f5ff;--card:#fff;--fg:#1b1f4a;--mute:#5a5f86;--line:#d9ddf3;--blue:#2f49d1;--teal:#00796b;--pink:#c2185b;--gold:#ffb300;--violet:#6a2fbd;--red:#c62828;--on:#fff}
+          @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#10122a;--card:#1b1e3d;--fg:#eef0ff;--mute:#aab0da;--line:#343967;color-scheme:dark}}
+          :root[data-theme=dark]{--bg:#10122a;--card:#1b1e3d;--fg:#eef0ff;--mute:#aab0da;--line:#343967;color-scheme:dark}
+          *{box-sizing:border-box}
+          body{background:var(--bg);color:var(--fg);font:16px/1.5 Inter,system-ui,sans-serif}
+          main{max-width:640px;margin:auto;padding-block:16px 48px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+          h1,h2,h3{font-family:'Baloo 2',system-ui,sans-serif;margin:0;line-height:1.3}
+          .ur{font-family:'Noto Nastaliq Urdu',serif;direction:rtl;unicode-bidi:isolate;line-height:2.1;display:inline-block}
+          .bar{border-radius:14px;padding:10px 16px;color:var(--on);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+          .cover{background:linear-gradient(100deg,var(--violet),var(--blue),var(--teal))}
+          .cover h1{font-size:28px}
+          .g1{background:linear-gradient(90deg,var(--red),var(--pink))}.g2{background:linear-gradient(90deg,var(--blue),var(--violet))}.g3{background:linear-gradient(90deg,var(--teal),#2e7d32)}.g4{background:linear-gradient(90deg,#a84300,var(--pink))}
+          .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
+          .stats .bar{display:block}.stats b{display:block;font:800 22px 'Baloo 2',system-ui;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+          button{font:600 15px Inter,system-ui;border:0;border-radius:12px;padding:11px 16px;cursor:pointer;background:var(--blue);color:var(--on)}
+          a.wa{font:600 15px Inter,system-ui;border-radius:12px;padding:11px 16px;background:var(--teal);color:var(--on);text-decoration:none}
+          button.alt{background:var(--card);color:var(--fg);border:2px solid var(--line)}
+          button.wa{background:var(--teal)}button.big-got{width:100%;font-size:17px;background:linear-gradient(90deg,var(--teal),#2e7d32)}button.danger{background:var(--red)}
+          button:disabled{opacity:.5}
+          button:focus-visible,input:focus-visible,textarea:focus-visible,.page:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+          .big{width:100%;font-size:17px;background:linear-gradient(90deg,var(--pink),var(--violet))}
+          .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+          select{font:16px Inter,system-ui;padding:11px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg)}.time{display:flex;gap:8px}.time select{flex:1;min-width:0}
+          a.cal{display:block;width:100%;text-align:center;background:var(--violet)!important}
+          input,textarea{width:100%;font:16px Inter,system-ui;padding:11px;border-radius:12px;border:2px solid var(--line);background:var(--card);color:var(--fg)}
+          label{display:block;margin-top:12px;font-weight:600}
+          label span{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+          h2{font-size:19px;margin:20px 0 8px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+          .page{display:block;width:100%;text-align:left;background:var(--card);color:var(--fg);border:1px solid var(--line);padding:0;overflow:hidden;margin-bottom:10px}
+          .page .bar{border-radius:0}.page div.in{padding:8px 16px;color:var(--mute);font-weight:400}
+          .box{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:10px;overflow-wrap:anywhere}
+          dl{margin:0}dt{color:var(--mute);font-size:13px;display:flex;justify-content:space-between;gap:8px}dd{margin:0 0 10px;font-weight:600}
+          .prog{height:14px;background:var(--line);border-radius:9px;overflow:hidden}.prog i{display:block;height:100%;background:linear-gradient(90deg,var(--gold),var(--teal))}
+          .note{color:var(--mute);font-size:14px}.warn{background:var(--gold);color:#2b1d00;border-radius:12px;padding:10px 14px;margin-top:10px}
+          summary{cursor:pointer;margin-top:24px;font-weight:600;color:var(--mute)}
+          pre{white-space:pre-wrap;font:inherit;margin:0;user-select:all}
+          .tile{border:0;border-radius:18px;padding:14px;color:#fff;min-width:0}.tile b{display:block;font:800 24px 'Baloo 2',system-ui;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.tile>span{display:block}
+          .door{display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;min-height:32vh;margin-top:14px;font:800 28px 'Baloo 2',system-ui}.door small{font:600 16px Inter,system-ui}
+          .cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}.cols>div{display:flex;flex-direction:column}.cols label{flex:1}input.money{font-size:24px;font-weight:600}
+          .sale{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}.good{color:var(--teal);font-weight:600}.bad{color:var(--red);font-weight:600}
+          table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left}.wide{overflow-x:auto}
+          .mic{width:100%;margin-top:12px;font-size:22px;padding:18px;background:linear-gradient(90deg,#a84300,var(--pink))}
+          #splash{position:fixed;inset:0;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#fff;background:linear-gradient(160deg,#6a2fbd,#2f49d1,#00796b);animation:bye .4s ease 1.6s forwards}
+          #splash b{font:800 34px 'Baloo 2',system-ui}#splash i{font-style:normal;font-size:72px}
+          @keyframes bye{to{opacity:0;visibility:hidden}}
+          </style>
+          <div id="splash"><i>⚙️🔧</i><b>Faizan Auto Store</b><b class="ur">فیضان آٹو اسٹور</b></div>
+          <main>
+          <header class="bar cover"><h1>Faizan Auto Store</h1><h1 class="ur">فیضان آٹو اسٹور</h1></header>
+          <div id="status" class="warn" role="status">Opening your saved pages… <span class="ur">صفحات کھل رہے ہیں</span></div>
+          <div id="view"></div>
+          </main>
+          <script>
+          const $=id=>document.getElementById(id), view=$('view');
+          let loans=[], ready=false, col=null, dl=null, query='', confirmDel=false, lastHash=null, moreOpen=false;
+          const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+          const bi=(e,u)=>`<span>${e}</span><span class="ur">${u}</span>`;
+          const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+          const latin=s=>String(s).replace(/[۰-۹]/g,c=>c.charCodeAt(0)-1776).replace(/[٠-٩]/g,c=>c.charCodeAt(0)-1632);
+          const num=s=>Number(latin(s).replace(/[,\s]/g,''));
+          const phone=s=>{let p=latin(s).replace(/\D/g,'');if(p.startsWith('00'))p=p.slice(2);else if(p.startsWith('0'))p='92'+p.slice(1);return p};
+          const rs=n=>'Rs '+Number(n||0).toLocaleString('en-PK');
+          const paid=l=>(l.payments||[]).reduce((a,p)=>a+Number(p.amount||0),0);
+          const left=l=>Math.max(0,l.amount-paid(l));
+          const gotOn=l=>left(l)===0?(l.payments||[]).at(-1)?.date||'':'';
+          const at=l=>l.time||'10:00';
+          const ampm=t=>{const [h,m]=t.split(':').map(Number);return (h%12||12)+':'+String(m).padStart(2,'0')+(h<12?' AM':' PM')};
+          const nowHM=()=>new Date().toTimeString().slice(0,5);
+          const ringing=l=>left(l)>0&&(l.due<today()||(l.due===today()&&at(l)<=nowHM()));
+          const calendar=l=>{const d=l.due.replace(/-/g,''),t=at(l).replace(':','')+'00';return 'https://calendar.google.com/calendar/render?action=TEMPLATE&ctz=Asia/Karachi&dates='+d+'T'+t+'/'+d+'T'+t+'&text='+encodeURIComponent('Abbu: send loan reminder to '+l.name+' · ابو، قرض کی یاد دہانی بھیجیں')+'&details='+encodeURIComponent('Tap to send on WhatsApp:\nhttps://wa.me/'+phone(l.phone)+'?text='+encodeURIComponent(msg(l)))};
+          const stamp=l=>l.due+' '+at(l);
+          const isSet=l=>l.sched===stamp(l);
+          const daysTo=l=>Math.round((Date.parse(l.due)-Date.parse(today()))/864e5);
+          const autoNote=l=>left(l)===0?'':isSet(l)?' · auto send set ✓':daysTo(l)<=14&&daysTo(l)>=0&&!ringing(l)?' · set auto send now':'';
+          const state=l=>left(l)===0?['g3','Paid','ادا ہو گیا']:l.due<today()?['g1','Late','تاخیر']:l.due===today()?(ringing(l)?(isSet(l)?['g4','Scheduled, check WhatsApp','واٹس ایپ دیکھیں']:['g1','Send now','ابھی بھیجیں']):['g4','Today at '+ampm(at(l)),'آج واپسی']):['g2','Waiting','باقی'];
+          const msg=l=>`Assalam-o-Alaikum ${l.name},\nA kind reminder: ${rs(left(l))} from the loan taken on ${l.taken} ${l.due>=today()?'is due on':'was due on'} ${l.due}. Please return it. Thank you.\n\nالسلام علیکم ${l.name}،\nیاد دہانی: ${l.taken} کو لیے گئے قرض میں سے ${rs(left(l))} باقی ہیں۔ واپسی کی تاریخ ${l.due} ہے۔ براہِ کرم رقم واپس کر دیں۔ شکریہ۔`;
+          const card=l=>{const [g,e,u]=state(l);return `<button class="page" data-go="p-${esc(l.id)}"><div class="bar ${g}"><h3>${esc(l.name)}</h3><h3>${rs(left(l))}</h3></div><div class="in bar">${bi(e+(gotOn(l)?' · received '+esc(gotOn(l)):' · return '+esc(l.due))+autoNote(l),u)}</div></button>`};
+          const sorted=()=>[...loans].sort((a,b)=>(left(a)===0)-(left(b)===0)||String(a.due).localeCompare(b.due));
+          function say(t){const s=$('status');s.textContent=t;s.hidden=!t}
+
+          function listHTML(){
+            const q=query.toLowerCase(), m=sorted().filter(l=>(l.name+' '+l.phone+' '+l.address).toLowerCase().includes(q));
+            return m.length?m.map(card).join(''):`<div class="box">${loans.length?'No page matches your search.':ready?'No pages yet. Press “Add page” to write your first loan.<br><span class="ur">ابھی کوئی صفحہ نہیں۔ پہلا قرض لکھنے کے لیے نیا صفحہ بنائیں۔</span>':'Your pages will appear here. <span class="ur">آپ کے صفحات یہاں آئیں گے</span>'}</div>`;
+          }
+          function home(){
+            const open=loans.filter(l=>left(l)>0), due=open.filter(l=>ringing(l));
+            const todo=sorted().filter(l=>left(l)>0&&!isSet(l)&&(ringing(l)||(daysTo(l)>=0&&daysTo(l)<=14)));
+            view.innerHTML=`<div class="row"><button class="alt" data-go="">⌂ Home · <span class="ur">ہوم</span></button></div><button class="big" data-go="new" style="margin-top:12px">＋ Add page · <span class="ur">نیا صفحہ</span></button>
+            ${todo.length?`<div class="warn" style="margin-top:14px"><b>🔔 Abbu's work: ${todo.length} · <span class="ur">ابو کا کام</span></b></div><div style="margin-top:8px">${todo.map(card).join('')}</div>`:''}
+            <h2>${bi('My pages','میرے صفحات')}</h2>${loans.length>5?`<input id="q" type="search" placeholder="Search · تلاش" aria-label="Search" value="${esc(query)}" style="margin-bottom:10px">`:''}<div id="list">${listHTML()}</div>
+            <details${moreOpen?' open':''}><summary>More: total and backup · <span class="ur">مزید</span></summary>
+            <div class="stats"><div class="bar g2">${bi('To receive','وصول کرنا ہے')}<b>${rs(open.reduce((a,l)=>a+left(l),0))}</b></div><div class="bar g1">${bi('Send now','ابھی بھیجیں')}<b>${due.length}</b></div></div>
+            <div class="row"><button class="alt" id="backup" ${loans.length?'':'disabled'}>Save backup · محفوظ کاپی</button><button class="alt" id="restore">Restore · واپس لائیں</button><input type="file" id="file" accept=".json" hidden></div></details>`;
+          }
+          const field=(id,e,u,v,extra='')=>`<label for="${id}"><span>${bi(e,u)}</span></label><input id="${id}" value="${esc(v)}" ${extra}>`;
+          const opts=(list,v)=>list.map(x=>`<option${x===v?' selected':''}>${x}</option>`).join('');
+          const timeBoxes=t=>{const [h,m]=t.split(':').map(Number);return `<select id="hour" aria-label="Hour">${opts(Array.from({length:12},(_,i)=>String(i+1)),String(h%12||12))}</select><select id="min" aria-label="Minutes">${opts(Array.from({length:60},(_,i)=>String(i).padStart(2,'0')),String(m).padStart(2,'0'))}</select><select id="half" aria-label="AM or PM">${opts(['AM','PM'],h<12?'AM':'PM')}</select>`};
+          function form(l){
+            view.innerHTML=`<div class="row"><button class="alt" data-go="loans">← Back · <span class="ur">واپس</span></button></div>
+            <h2>${l?bi('Edit page','صفحہ درست کریں'):bi('New page','نیا صفحہ')}</h2><form id="f" data-id="${esc(l?.id||'')}" novalidate>
+            ${field('name','Name','نام',l?.name||'','maxlength="80"')}
+            ${field('amount','Loan amount (Rs)','قرض کی رقم',l?.amount||'','inputmode="numeric"')}
+            ${field('phone','WhatsApp number','واٹس ایپ نمبر',l?.phone||'','inputmode="tel" placeholder="03XX XXXXXXX"')}
+            ${field('address','Address','پتہ',l?.address||'','maxlength="200"')}
+            ${field('taken','Date loan was taken','قرض لینے کی تاریخ',l?.taken||today(),'type="date"')}
+            ${field('due','Return date','واپسی کی تاریخ',l?.due||'','type="date"')}
+            <label for="hour"><span>${bi('Reminder time','یاد دہانی کا وقت')}</span></label><div class="time">${timeBoxes(l?at(l):'10:00')}</div>
+            <label for="note"><span>${bi('Note (optional)','نوٹ')}</span></label><textarea id="note" rows="2" maxlength="500">${esc(l?.note||'')}</textarea>
+            <div id="err" class="warn" hidden></div><div class="row"><button class="big">Save page · <span class="ur">محفوظ کریں</span></button></div></form>`;
+          }
+          function page(l){
+            const [g,e,u]=state(l), s=sorted(), i=s.findIndex(x=>x.id===l.id), p=s[i-1], n=s[i+1];
+            const row=(a,b,v)=>`<dt>${bi(a,b)}</dt><dd>${v}</dd>`;
+            view.innerHTML=`<div class="row"><button class="alt" data-go="loans">← All pages · تمام</button><button class="alt" ${p?`data-go="p-${esc(p.id)}"`:'disabled'}>‹ Previous · پچھلا</button><button class="alt" ${n?`data-go="p-${esc(n.id)}"`:'disabled'}>Next · اگلا ›</button></div>
+            <div class="bar ${g}" style="margin-top:10px"><h3>${esc(l.name)}</h3>${bi(e,u)}</div>
+            <div class="box"><dl>${row('Remaining','باقی رقم',rs(left(l)))}${row('Loan amount','کل قرض',rs(l.amount))}${row('WhatsApp','واٹس ایپ',esc(l.phone))}${row('Address','پتہ',esc(l.address))}${row('Taken on','لینے کی تاریخ',esc(l.taken))}${row('Return date','واپسی کی تاریخ',esc(l.due))}${row('Reminder time','یاد دہانی کا وقت',ampm(at(l)))}${gotOn(l)?row('Loan received on','رقم ملنے کی تاریخ',esc(gotOn(l))):''}${l.note?row('Note','نوٹ',esc(l.note)):''}</dl>
+            <div class="prog" role="img" aria-label="${rs(paid(l))} received"><i style="width:${Math.min(100,paid(l)/l.amount*100)}%"></i></div></div>
+            ${left(l)?`<div class="row"><button class="wa big-got" id="got">✓ Loan received · رقم مل گئی</button></div><p class="note">Press when you get all the money. Today's date is saved by itself.</p>
+            <div class="box">🔔 <b>Phone notification: ${esc(l.due)}, ${ampm(at(l))}</b><p class="note">It is set by itself. اطلاع خود لگ جاتی ہے</p></div>
+            <h2>${bi('Send automatically','خود بخود بھیجیں')}</h2><div class="box">${isSet(l)?`<b>Auto send set ✓</b><p class="note">WhatsApp will send it on ${esc(l.due)} at ${ampm(at(l))}. If you get the money early, delete the scheduled message in WhatsApp.</p><button class="alt" id="unset">Not set · منسوخ</button>`:daysTo(l)>14?`<p>WhatsApp allows only 14 days ahead. Come back in <b>${daysTo(l)-14} days</b>.</p>`:`<ol><li>Press <b>Open in WhatsApp</b> below.</li><li><b>Press and hold</b> the Send button.</li><li>Choose <b>${esc(l.due)}</b> and <b>${ampm(at(l))}</b>.</li><li>Come back and press the button here.</li></ol><p class="ur">واٹس ایپ کھولیں، بھیجنے کا بٹن دبا کر رکھیں، تاریخ اور وقت چنیں۔</p><p class="note">The time must be at least 10 minutes from now.</p><button id="set">I scheduled it · میں نے لگا دیا</button>`}</div>
+            <h2>${bi('WhatsApp reminder','یاد دہانی')}</h2><div class="box"><pre>${esc(msg(l))}</pre><div class="row"><a href="https://wa.me/${phone(l.phone)}?text=${encodeURIComponent(msg(l))}" target="_blank" rel="noopener" class="wa">Open in WhatsApp · بھیجیں</a><button class="alt" id="copy">Copy · کاپی</button></div><p class="note">WhatsApp opens with the message written. You press Send. If it does not open, copy the message and paste it in the chat.</p></div>
+            <h2>${bi('Money received','رقم وصول ہوئی')}</h2><div class="box"><input id="pay" inputmode="numeric" placeholder="Amount · رقم" aria-label="Amount received"><div class="row"><button id="addpay">Add payment · رقم لکھیں</button></div></div>`:''}
+            ${(l.payments||[]).length?`<div class="box">${l.payments.map(x=>`<div>${esc(x.date)} — ${rs(x.amount)}</div>`).join('')}<div class="row"><button class="alt" id="undo">Remove last payment · آخری رقم ہٹائیں</button></div></div>`:''}
+            <div class="row"><button class="alt" data-go="e-${esc(l.id)}">Edit · درست کریں</button><button class="${confirmDel?'danger':'alt'}" id="del">${confirmDel?'Press again to delete · دوبارہ دبائیں':'Delete · حذف کریں'}</button></div>`;
+          }
+          function render(){
+            const h=location.hash.slice(1); if(h!==lastHash){confirmDel=false;lastHash=h;scrollTo(0,0)}
+            const l=loans.find(x=>x.id===h.slice(2));
+            if(h==='')menu(); else if(h==='s')shop(); else if(h==='s-report')report(); else if(h==='new')form(); else if(h.startsWith('e-')&&l)form(l); else if(h.startsWith('p-')&&l)page(l); else home();
+          }
+          const go=h=>{if(location.hash.slice(1)===h)render();else location.hash=h};
+          addEventListener('hashchange',render);
+
+          const KEY='faizan-loans';
+          const readLocal=()=>{try{return JSON.parse(localStorage.getItem(KEY))||[]}catch{return []}};
+          const writeLocal=a=>{try{localStorage.setItem(KEY,JSON.stringify(a));return true}catch{return false}};
+          let cloud=[];
+          const ringData=()=>loans.filter(l=>left(l)>0).map(l=>({id:l.id,name:l.name,when:new Date(l.due+'T'+at(l)).getTime(),link:'https://wa.me/'+phone(l.phone)+'?text='+encodeURIComponent(msg(l))}));
+          function merge(){loans=readLocal();window.Phone?.sync(JSON.stringify(ringData().concat(reportData())))}
+          const limit=p=>Promise.race([p,new Promise((_,no)=>setTimeout(no,8000))]);
+          async function save(l){
+            if(col)try{
+              const {id,...data}=l; await limit(col.doc(id).set(data));
+              writeLocal(readLocal().filter(x=>x.id!==id)); cloud=cloud.filter(x=>x.id!==id).concat(l); merge(); say(''); return true;
+            }catch{}
+            if(writeLocal(readLocal().filter(x=>x.id!==l.id).concat(l))){merge();say('');return true}
+            say('NOT SAVED. Write it on paper for now. محفوظ نہیں ہوا');return false;
+          }
+          const newId=()=>'l'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+          const current=()=>loans.find(x=>x.id===location.hash.slice(3));
+
+          view.addEventListener('toggle',e=>{moreOpen=e.target.open},true);
+          view.addEventListener('input',e=>{if(e.target.id==='q'){query=e.target.value;$('list').innerHTML=listHTML()}});
+          view.addEventListener('submit',async e=>{
+            e.preventDefault(); if(e.target.id!=='f')return; const f=e.target, old=loans.find(x=>x.id===f.dataset.id);
+            const v=k=>$(k).value.trim();
+            const l={...old,id:old?.id||newId(),name:v('name'),amount:num(v('amount')),phone:v('phone'),address:v('address'),taken:v('taken'),due:v('due'),note:v('note'),time:String(Number(v('hour'))%12+(v('half')==='PM'?12:0)).padStart(2,'0')+':'+v('min'),payments:old?.payments||[]};
+            const bad=!l.name?'Write the name.':!(l.amount>0)?'Write the amount in numbers.':phone(l.phone).length<10?'Write the full WhatsApp number.':!l.address?'Write the address.':!l.taken||!l.due?'Choose both dates.':l.due<l.taken?'Return date is before the loan date.':'';
+            if(bad){$('err').textContent=bad;$('err').hidden=false;return}
+            const b=f.querySelector('.big');b.disabled=true;
+            if(await save(l))go('p-'+l.id);else b.disabled=false;
+          });
+          view.addEventListener('click',async e=>{
+            const t=e.target.closest('button'); if(!t)return;
+            if(t.dataset.go!==undefined)return go(t.dataset.go);
+            const l=current();
+            if(t.id==='copy'){Phone.copy(msg(l));t.textContent='Copied'}
+            if(t.id==='addpay'){const a=num($('pay').value);if(!(a>0)||a>left(l)){say('Write an amount between 1 and '+left(l));return}t.disabled=true;say('');await save({...l,payments:[...(l.payments||[]),{amount:a,date:today()}]});render()}
+            if(t.id==='got'){t.disabled=true;await save({...l,payments:[...(l.payments||[]),{amount:left(l),date:today()}]});render();if(isSet(l))say('Now delete the scheduled message in WhatsApp. واٹس ایپ میں لگا ہوا پیغام حذف کریں')}
+            if(t.id==='set'){await save({...l,sched:stamp(l)});render()}
+            if(t.id==='unset'){await save({...l,sched:''});render()}
+            if(t.id==='undo'){await save({...l,payments:l.payments.slice(0,-1)});render()}
+            if(t.id==='del'){if(!confirmDel){confirmDel=true;return render()}try{if(cloud.some(x=>x.id===l.id))await limit(col.doc(l.id).delete());cloud=cloud.filter(x=>x.id!==l.id);writeLocal(readLocal().filter(x=>x.id!==l.id));merge();go('loans')}catch{say('Could not delete. Try again. حذف نہیں ہوا')}}
+            if(t.id==='backup')Phone.backup('faizan-auto-store-backup-'+today()+'.json',JSON.stringify({loans,sales:readSales(),reportTime:rtime()},null,1));
+            if(t.id==='restore')$('file').click();
+          });
+          view.addEventListener('change',async e=>{
+            if(e.target.id!=='file'||!e.target.files[0])return;
+            try{
+              const data=JSON.parse(await e.target.files[0].text()); let n=0,skip=0,m=0;
+              const list=Array.isArray(data)?data:data.loans;
+              for(const l of list){
+                if(!/^[A-Za-z0-9_-]+$/.test(l.id)||!l.name||!(l.amount>0))continue;
+                if(loans.some(x=>x.id===l.id)){skip++;continue}
+                if(!await save(l))return; n++;
+              }
+              const all=readSales();
+              for(const s of data.sales||[]){
+                if(!/^[A-Za-z0-9_-]+$/.test(s.id)||!(s.qty>0)||!(s.sale>=0)||!(s.cost>=0)||all.some(x=>x.id===s.id))continue;
+                all.push(s); m++;
+              }
+              if(!writeSales(all))return say('NOT SAVED. محفوظ نہیں ہوا');
+              if(/^\d\d:\d\d$/.test(data.reportTime||''))setRtime(data.reportTime);
+              merge(); render(); say(`Restored ${n} loan pages and ${m} sales. ${skip} loan pages were already here.`);
+            }catch{say('This file is not a backup of this app.')}
+          });
+
+          // ---------- sale and profit ----------
+          const readSales=()=>{try{return JSON.parse(localStorage.getItem('faizan-sales'))||[]}catch{return []}};
+          const writeSales=a=>{try{localStorage.setItem('faizan-sales',JSON.stringify(a));return true}catch{return false}};
+          const rtime=()=>{try{return localStorage.getItem('faizan-report-time')||'20:00'}catch{return '20:00'}};
+          const setRtime=t=>{try{localStorage.setItem('faizan-report-time',t)}catch{}};
+          const ymd=d=>new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10);
+          const r2=n=>Math.round(n*100)/100;
+          const total=a=>a.reduce((t,s)=>({n:t.n+1,sale:r2(t.sale+s.qty*s.sale),cost:r2(t.cost+s.qty*s.cost),profit:r2(t.profit+s.qty*(s.sale-s.cost))}),{n:0,sale:0,cost:0,profit:0});
+          const inPeriod=p=>total(readSales().filter(s=>s.date.startsWith(p)));
+          function reportData(){
+            const out=[], now=new Date(), t=rtime();
+            const add=(id,date,plus,title,period,empty)=>{
+              const when=new Date(date+'T'+t).getTime()+plus*6e4; if(!(when>Date.now()))return;
+              const x=inPeriod(period);
+              out.push({id,when,page:'s-report',title,text:x.n?`Sale ${rs(x.sale)} · Profit ${rs(x.profit)}`:empty});
+            };
+            for(let i=0;i<30;i++){const d=ymd(new Date(now.getFullYear(),now.getMonth(),now.getDate()+i));
+              add('rep-d-'+d,d,0,"Today's sale and profit · آج کا منافع",d,'Open and write today\'s sales · آج کی فروخت لکھیں')}
+            const end=ymd(new Date(now.getFullYear(),now.getMonth()+1,0)), y=String(now.getFullYear());
+            add('rep-m-'+end.slice(0,7),end,1,'This month · اس مہینے کا حساب',end.slice(0,7),'No sales written this month.');
+            add('rep-y-'+y,y+'-12-31',2,'This year · اس سال کا حساب',y,'No sales written this year.');
+            return out;
+          }
+          const two=x=>`<div class="stats"><div class="tile g2">${bi('Sale','فروخت')}<b>${rs(x.sale)}</b></div><div class="tile ${x.profit<0?'g1':'g3'}">${x.profit<0?bi('Loss','نقصان'):bi('Profit','منافع')}<b>${rs(Math.abs(x.profit))}</b></div></div><p class="note">Actual price of goods · <span class="ur">اصل قیمت</span>: <b>${rs(x.cost)}</b></p>`;
+          function menu(){
+            const d=inPeriod(today()), open=loans.filter(l=>left(l)>0);
+            view.innerHTML=`<button class="tile door g1" data-go="loans">${bi('📒 Loan book','ادھار کھاتہ')}<small>To receive: ${rs(open.reduce((a,l)=>a+left(l),0))}</small></button>
+            <button class="tile door g3" data-go="s">${bi('💰 Sale &amp; profit','فروخت اور منافع')}<small>Today's profit: ${rs(d.profit)}</small></button>
+            <div class="row"><button class="alt" id="backup">Save backup · محفوظ کاپی</button><button class="alt" id="restore">Restore · واپس لائیں</button><input type="file" id="file" accept=".json" hidden></div>`;
+          }
+          const saleCard=s=>{const p=r2(s.qty*(s.sale-s.cost));return `<div class="box sale"><div><b>${rs(s.cost)} → ${rs(s.sale)}</b>${s.qty!==1||s.item?' <span class="note">'+esc(s.item)+' × '+esc(s.qty)+'</span>':''}<div class="note">${esc(s.date)} ${s.time?ampm(esc(s.time)):''}</div></div><div class="${p<0?'bad':'good'}">${p<0?'Loss':'Profit'} ${rs(Math.abs(p))}</div><button class="alt" data-sale="${esc(s.id)}">${delSale===s.id?'Press again · دوبارہ':'Delete · حذف'}</button></div>`};
+          let delSale='', saved='', voice=null, histOpen=false;
+          function shop(){
+            const all=readSales(), day=all.filter(s=>s.date===today()), old=all.filter(s=>s.date!==today()).sort((a,b)=>b.date.localeCompare(a.date));
+            view.innerHTML=`<div class="row"><button class="alt" data-go="">⌂ Home · <span class="ur">ہوم</span></button><button class="alt" data-go="s-report">📊 Month &amp; year · <span class="ur">حساب</span></button></div>
+            <h2>${bi('Today','آج')}</h2>${two(total(day))}
+            <form id="sf" class="box" novalidate>
+            <div class="cols"><div>${field('cost','Actual price','اصل قیمت','','inputmode="decimal" class="money"')}</div><div>${field('sold','Sold price','فروخت قیمت','','inputmode="decimal" class="money"')}</div></div>
+            <button type="button" class="mic" id="mic">🎤 Speak · <span class="ur">بولیں</span></button>
+            <div id="serr" class="warn" hidden></div><div class="row"><button class="big">Save · <span class="ur">محفوظ کریں</span></button></div></form>
+            ${saved?`<div class="warn" role="status">${esc(saved)}</div>`:''}
+            <h2>${bi("Today's history",'آج کی فہرست')}</h2>${day.length?day.slice().reverse().map(saleCard).join(''):'<p class="note">Nothing saved today.</p>'}
+            <details id="hist"${histOpen?' open':''}><summary>Old history · <span class="ur">پرانا ریکارڈ</span></summary>${old.length?old.map(saleCard).join(''):'<p class="note">No old records.</p>'}</details>`;
+            saved='';
+          }
+          function report(){
+            const all=readSales(), m=today().slice(0,7), y=m.slice(0,4);
+            const group=len=>[...new Set(all.map(s=>s.date.slice(0,len)))].sort().reverse();
+            const table=(title,keys)=>`<details><summary>${title}</summary>${keys.length?`<div class="box wide"><table><tr><th>Date</th><th>Sale<br><span class="ur">فروخت</span></th><th>Profit<br><span class="ur">منافع</span></th></tr>${keys.map(k=>{const x=inPeriod(k);return `<tr><td>${esc(k)}</td><td>${rs(x.sale)}</td><td>${rs(x.profit)}</td></tr>`}).join('')}</table></div>`:'<p class="note">Nothing written yet.</p>'}</details>`;
+            view.innerHTML=`<div class="row"><button class="alt" data-go="">⌂ Home · <span class="ur">ہوم</span></button><button class="alt" data-go="s">← Write a sale</button></div>
+            <h2>${bi('Today','آج')}</h2>${two(inPeriod(today()))}<h2>${bi('This month','اس مہینے')}</h2>${two(inPeriod(m))}<h2>${bi('This year','اس سال')}</h2>${two(inPeriod(y))}
+            ${table('Every day · <span class="ur">ہر دن</span>',group(10))}${table('Every month · <span class="ur">ہر مہینہ</span>',group(7))}${table('Every year · <span class="ur">ہر سال</span>',group(4))}
+            <h2>${bi('Evening reminder','شام کی اطلاع')}</h2><div class="box"><p>Set now: <b>${ampm(rtime())}</b></p><div class="time">${timeBoxes(rtime())}</div><div class="row"><button id="settime">Save time · <span class="ur">وقت محفوظ کریں</span></button></div><p class="note">Every day at this time. Month total on the last day of the month, year total on 31 December.</p></div>
+            ${saved?`<div class="warn" role="status">${esc(saved)}</div>`:''}`;
+            saved='';
+          }
+          // ---------- saving, by typing or by voice ----------
+          const UNITS=new Map();
+          'صفر ایک دو تین چار پانچ چھ سات آٹھ نو دس گیارہ بارہ تیرہ چودہ پندرہ سولہ سترہ اٹھارہ انیس بیس اکیس بائیس تئیس چوبیس پچیس چھبیس ستائیس اٹھائیس انتیس تیس اکتیس بتیس تینتیس چونتیس پینتیس چھتیس سینتیس اڑتیس انتالیس چالیس اکتالیس بیالیس تینتالیس چوالیس پینتالیس چھیالیس سینتالیس اڑتالیس انچاس پچاس اکاون باون ترپن چون پچپن چھپن ستاون اٹھاون انسٹھ ساٹھ اکسٹھ باسٹھ تریسٹھ چونسٹھ پینسٹھ چھیاسٹھ سڑسٹھ اڑسٹھ انہتر ستر اکہتر بہتر تہتر چوہتر پچھتر چھہتر ستتر اٹھہتر اناسی اسی اکیاسی بیاسی تراسی چوراسی پچاسی چھیاسی ستاسی اٹھاسی نواسی نوے اکانوے بانوے ترانوے چورانوے پچانوے چھیانوے ستانوے اٹھانوے ننانوے'.split(' ').forEach((w,i)=>UNITS.set(w,i));
+          'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ').forEach((w,i)=>UNITS.set(w,i));
+          'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ').forEach((w,i)=>UNITS.set(w,(i+2)*10));
+          const TIMES=new Map([['سو',100],['hundred',100],['ہزار',1000],['thousand',1000],['لاکھ',100000],['lakh',100000]]);
+          const SKIP=new Set(['روپے','روپیہ','روپئے','rupees','rupee','rs','and','اور']);
+          function spoken(text){
+            const words=latin(text).toLowerCase().replace(/(\d),(?=\d)/g,'$1').replace(/(\d)(?=[^\d.\s])/g,'$1 ').replace(/[-،,۔!?]/g,' ').replace(/\.(?!\d)/g,' ').split(/\s+/).filter(w=>w&&!SKIP.has(w));
+            let sum=0,cur=0,last='',any=false;
+            for(const w of words){
+              if(TIMES.has(w)){const m=TIMES.get(w); if(m===100)cur=(cur||1)*100; else{sum+=(cur||1)*m;cur=0} last='times'; any=true; continue}
+              const isNum=/^\d+(\.\d+)?$/.test(w), n=isNum?Number(w):UNITS.get(w);
+              if(n===undefined)return NaN;
+              // two numbers side by side (like "10 50") are not clear, so ask again
+              if(last==='num'&&!(cur%100>=20&&cur%10===0&&n<10&&!isNum))return NaN;
+              cur+=n; last='num'; any=true;
+            }
+            return any?sum+cur:NaN;
+          }
+          const fail=t=>{const e=$('serr');if(e){e.textContent=t;e.hidden=false}};
+          function addSale(c,s){
+            const all=readSales().concat({id:newId(),date:today(),time:nowHM(),item:'',qty:1,cost:c,sale:s});
+            if(!writeSales(all))return fail('NOT SAVED. Write it on paper. محفوظ نہیں ہوا');
+            saved=`Saved ✓ محفوظ ہو گیا: ${rs(c)} → ${rs(s)}, ${s<c?'loss':'profit'} ${rs(Math.abs(r2(s-c)))}`; merge(); shop();
+          }
+          view.addEventListener('submit',e=>{
+            if(e.target.id!=='sf')return;
+            const v=k=>$(k).value.trim(), c=num(v('cost')), s=num(v('sold'));
+            if(!v('cost')||!(c>=0))return fail('Write the actual price. اصل قیمت لکھیں');
+            if(!v('sold')||!(s>=0))return fail('Write the sold price. فروخت قیمت لکھیں');
+            addSale(c,s);
+          });
+          view.addEventListener('toggle',e=>{if(e.target.id==='hist')histOpen=e.target.open},true);
+          window.heard=text=>{
+            const v=voice; voice=null;
+            if(!v||location.hash!=='#s'||!text)return;
+            const n=spoken(text);
+            if(!(n>=0))return fail(`Not understood: “${text}”. Press Speak again. دوبارہ بولیں`);
+            if(v.cost===undefined){$('cost').value=n; voice={cost:n}; Phone.listen('فروخت قیمت بولیں · Say SOLD price'); return}
+            addSale(v.cost,n);
+          };
+
+          view.addEventListener('click',e=>{
+            const t=e.target.closest('button'); if(!t)return;
+            if(t.dataset.sale){
+              if(delSale!==t.dataset.sale){delSale=t.dataset.sale;t.textContent='Press again · دوبارہ';return}
+              writeSales(readSales().filter(s=>s.id!==delSale));delSale='';merge();shop();
+            }
+            if(t.id==='mic'){voice={};$('serr').hidden=true;Phone.listen('اصل قیمت بولیں · Say ACTUAL price')}
+            if(t.id==='settime'){
+              setRtime(String(Number($('hour').value)%12+($('half').value==='PM'?12:0)).padStart(2,'0')+':'+$('min').value);
+              merge();saved='Time saved ✓ وقت محفوظ ہو گیا';report();
+            }
+          });
+
+          ready=true;say('');merge();render();
+          let rang='';
+          setInterval(()=>{const k=loans.filter(ringing).map(l=>l.id).join();if(k!==rang){rang=k;if(!/^(new|e-|s)/.test(location.hash.slice(1))&&!['q','pay'].includes(document.activeElement?.id))render()}},30000);
+          </script>
+          </body></html>
+          FILE_END
+      - name: Write app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+        run: |
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'FILE_END'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@color/bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          FILE_END
+      - name: Write app/src/main/res/values/colors.xml
+        run: |
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'FILE_END'
+          <resources><color name="bg">#2F49D1</color></resources>
+          FILE_END
+      - name: Write app/src/main/res/drawable/ic_fg.xml
+        run: |
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_fg.xml <<'FILE_END'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M77.0,54.0 L82.8,57.3 L81.8,62.1 L75.2,62.9 L72.6,67.5 L75.4,73.6 L71.8,76.9 L66.0,73.6 L61.1,75.9 L59.8,82.4 L54.9,83.0 L52.1,76.9 L46.9,75.9 L42.0,80.4 L37.7,78.0 L39.0,71.4 L35.4,67.5 L28.8,68.3 L26.7,63.8 L31.6,59.3 L31.0,54.0 L25.2,50.7 L26.2,45.9 L32.8,45.1 L35.4,40.5 L32.6,34.4 L36.2,31.1 L42.0,34.4 L46.9,32.1 L48.2,25.6 L53.1,25.0 L55.9,31.1 L61.1,32.1 L66.0,27.6 L70.3,30.0 L69.0,36.6 L72.6,40.5 L79.2,39.7 L81.3,44.2 L76.4,48.7 Z M42,54 a12,12 0 1,0 24,0 a12,12 0 1,0 -24,0 Z"/>
+            <path android:fillColor="#FFB300" android:fillType="evenOdd" android:pathData="M72,28 a12,12 0 0,0 -15,16 L34,67 a5,5 0 0,0 7,7 L64,51 a12,12 0 0,0 16,-15 L72,44 L65,43 L64,36 Z"/>
+          </vector>
+          FILE_END
+      - name: Write app/src/main/res/drawable/ic_note.xml
+        run: |
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_note.xml <<'FILE_END'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M92.0,54.0 L101.7,59.4 L100.1,67.4 L89.1,68.7 L84.7,76.3 L89.4,86.4 L83.4,91.9 L73.8,86.5 L65.7,90.1 L63.6,101.0 L55.5,102.0 L50.9,91.9 L42.3,90.1 L34.1,97.7 L27.0,93.7 L29.2,82.8 L23.3,76.3 L12.2,77.7 L8.8,70.3 L17.0,62.8 L16.0,54.0 L6.3,48.6 L7.9,40.6 L18.9,39.3 L23.3,31.7 L18.6,21.6 L24.6,16.1 L34.2,21.5 L42.3,17.9 L44.4,7.0 L52.5,6.0 L57.1,16.1 L65.7,17.9 L73.9,10.3 L81.0,14.3 L78.8,25.2 L84.7,31.7 L95.8,30.3 L99.2,37.7 L91.0,45.2 Z M36,54 a18,18 0 1,0 36,0 a18,18 0 1,0 -36,0 Z"/>
+          </vector>
+          FILE_END
+      - name: Build the APK
+        env:
+          KEY_ALIAS: faizan
+        run: |
+          export KEYSTORE_PASSWORD="$(cat app-key.pass)"
+          export KEY_PASSWORD="$KEYSTORE_PASSWORD"
+          export KEYSTORE_FILE="$GITHUB_WORKSPACE/app-key.p12"
+          gradle --no-daemon assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk FaizanAutoStore-4.apk
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify FaizanAutoStore-4.apk
+      - name: Put the APK in Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v4-$GITHUB_RUN_NUMBER" FaizanAutoStore-4.apk --repo "$GITHUB_REPOSITORY" --title "Faizan Auto Store 4" --notes "Tap the APK to download"
